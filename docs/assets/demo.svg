@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 532" width="880" height="532" role="img" aria-label="DuckDB terminal session querying Milvus backups with SQL">
+  <defs>
+    <linearGradient id="term-header" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1E242E"/>
+      <stop offset="100%" stop-color="#161B22"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer window -->
+  <rect x="1" y="1" width="878" height="530" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1.5"/>
+
+  <!-- Title bar -->
+  <path d="M 13 1.75 H 867 A 11.25 11.25 0 0 1 878.25 13 V 38 H 1.75 V 13 A 11.25 11.25 0 0 1 13 1.75 Z" fill="url(#term-header)"/>
+  <line x1="1.75" y1="38" x2="878.25" y2="38" stroke="#30363D" stroke-width="1"/>
+
+  <!-- Traffic lights -->
+  <circle cx="22" cy="20" r="5.5" fill="#FF5F56"/>
+  <circle cx="40" cy="20" r="5.5" fill="#FFBD2E"/>
+  <circle cx="58" cy="20" r="5.5" fill="#27C93F"/>
+
+  <!-- Window title -->
+  <text x="440" y="24" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" fill="#8B949E">duckdb -unsigned — milvus_backup v0.1.1</text>
+
+  <!-- SQL commands -->
+  <g font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" xml:space="preserve">
+    <!-- LOAD -->
+    <text x="28" y="68"><tspan fill="#FACC15" font-weight="700">D</tspan> <tspan fill="#79C0FF">LOAD</tspan> <tspan fill="#A5D6FF">'/path/to/milvus_backup.duckdb_extension'</tspan><tspan fill="#8B949E">;</tspan></text>
+
+    <!-- Query 1 -->
+    <text x="28" y="98" fill="#6E7681">-- 1. Inventory backups from meta JSON only (no binlogs read)</text>
+    <text x="28" y="120"><tspan fill="#FACC15" font-weight="700">D</tspan> <tspan fill="#79C0FF">SELECT</tspan> <tspan fill="#E6EDF3">name, format, collection_names, num_rows_inserted, has_delete_logs</tspan></text>
+    <text x="28" y="140"><tspan fill="#6E7681">&gt;</tspan> <tspan fill="#79C0FF">FROM</tspan> <tspan fill="#D2A8FF">milvus_backups</tspan><tspan fill="#E6EDF3">(</tspan><tspan fill="#A5D6FF">'/mnt/backups'</tspan><tspan fill="#E6EDF3">)</tspan><tspan fill="#8B949E">;</tspan></text>
+
+    <!-- Query 2 -->
+    <text x="28" y="310" fill="#6E7681">-- 2. Scan rows &amp; vector slices directly with delta-log tombstones applied</text>
+    <text x="28" y="332"><tspan fill="#FACC15" font-weight="700">D</tspan> <tspan fill="#79C0FF">SELECT</tspan> <tspan fill="#E6EDF3">id, vec[</tspan><tspan fill="#79C0FF">1</tspan><tspan fill="#E6EDF3">:</tspan><tspan fill="#79C0FF">4</tspan><tspan fill="#E6EDF3">], meta</tspan></text>
+    <text x="28" y="352"><tspan fill="#6E7681">&gt;</tspan> <tspan fill="#79C0FF">FROM</tspan> <tspan fill="#D2A8FF">milvus_backup_scan</tspan><tspan fill="#E6EDF3">(</tspan><tspan fill="#A5D6FF">'/mnt/backups'</tspan><tspan fill="#E6EDF3">, </tspan><tspan fill="#A5D6FF">'backup_20261027'</tspan><tspan fill="#E6EDF3">, </tspan><tspan fill="#A5D6FF">'messages'</tspan><tspan fill="#E6EDF3">)</tspan></text>
+    <text x="28" y="372"><tspan fill="#6E7681">&gt;</tspan> <tspan fill="#79C0FF">WHERE</tspan> <tspan fill="#E6EDF3">id &lt; </tspan><tspan fill="#79C0FF">3</tspan><tspan fill="#8B949E">;</tspan></text>
+  </g>
+
+  <!-- Table 1: exact vector grid (x: 28..852, y: 158..278) -->
+  <g>
+    <!-- Header background & outer border -->
+    <rect x="28" y="158" width="824" height="56" rx="6" fill="#161B22"/>
+    <rect x="28" y="208" width="824" height="6" fill="#161B22"/>
+    <rect x="28" y="158" width="824" height="120" rx="6" fill="none" stroke="#30363D" stroke-width="1"/>
+    <!-- Header/body divider -->
+    <line x1="28" y1="214" x2="852" y2="214" stroke="#30363D" stroke-width="1"/>
+    <!-- Vertical column dividers -->
+    <line x1="184" y1="158" x2="184" y2="278" stroke="#30363D" stroke-width="1"/>
+    <line x1="284" y1="158" x2="284" y2="278" stroke="#30363D" stroke-width="1"/>
+    <line x1="536" y1="158" x2="536" y2="278" stroke="#30363D" stroke-width="1"/>
+    <line x1="704" y1="158" x2="704" y2="278" stroke="#30363D" stroke-width="1"/>
+
+    <!-- Column headers (centered) -->
+    <g font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#F0F6FC" text-anchor="middle">
+      <text x="106" y="180">name</text>
+      <text x="234" y="180">format</text>
+      <text x="410" y="180">collection_names</text>
+      <text x="620" y="180">num_rows_inserted</text>
+      <text x="778" y="180">has_delete_logs</text>
+    </g>
+
+    <!-- Column types (centered) -->
+    <g font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#8B949E" text-anchor="middle">
+      <text x="106" y="200">varchar</text>
+      <text x="234" y="200">varchar</text>
+      <text x="410" y="200">varchar[]</text>
+      <text x="620" y="200">int64</text>
+      <text x="778" y="200">boolean</text>
+    </g>
+
+    <!-- Data rows -->
+    <g font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13">
+      <!-- Row 1 -->
+      <text x="42" y="240" fill="#E6EDF3">backup_20261027</text>
+      <text x="198" y="240" fill="#38BDF8">binlog</text>
+      <text x="298" y="240" fill="#E6EDF3">[db1.messages, db1.users]</text>
+      <text x="690" y="240" fill="#79C0FF" text-anchor="end">7</text>
+      <text x="718" y="240" fill="#4ADE80">true</text>
+
+      <!-- Row 2 -->
+      <text x="42" y="264" fill="#E6EDF3">backup_20261101</text>
+      <text x="198" y="264" fill="#FACC15">snapshot</text>
+      <text x="298" y="264" fill="#E6EDF3">[db9.docs]</text>
+      <text x="690" y="264" fill="#8B949E" text-anchor="end">NULL</text>
+      <text x="718" y="264" fill="#E6EDF3">false</text>
+    </g>
+  </g>
+
+  <!-- Table 2: exact vector grid (x: 28..492, y: 388..508) -->
+  <g>
+    <!-- Header background & outer border -->
+    <rect x="28" y="388" width="464" height="56" rx="6" fill="#161B22"/>
+    <rect x="28" y="438" width="464" height="6" fill="#161B22"/>
+    <rect x="28" y="388" width="464" height="120" rx="6" fill="none" stroke="#30363D" stroke-width="1"/>
+    <!-- Header/body divider -->
+    <line x1="28" y1="444" x2="492" y2="444" stroke="#30363D" stroke-width="1"/>
+    <!-- Vertical column dividers -->
+    <line x1="108" y1="388" x2="108" y2="508" stroke="#30363D" stroke-width="1"/>
+    <line x1="320" y1="388" x2="320" y2="508" stroke="#30363D" stroke-width="1"/>
+
+    <!-- Column headers (centered) -->
+    <g font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#F0F6FC" text-anchor="middle">
+      <text x="68" y="410">id</text>
+      <text x="214" y="410">vec[1:4]</text>
+      <text x="406" y="410">meta</text>
+    </g>
+
+    <!-- Column types (centered) -->
+    <g font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#8B949E" text-anchor="middle">
+      <text x="68" y="430">int64</text>
+      <text x="214" y="430">float[4]</text>
+      <text x="406" y="430">varchar</text>
+    </g>
+
+    <!-- Data rows -->
+    <g font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace" font-size="13">
+      <!-- Row 1 -->
+      <text x="94" y="470" fill="#79C0FF" text-anchor="end">0</text>
+      <text x="124" y="470" fill="#A5D6FF">[0.1, 0.2, 0.3, 0.4]</text>
+      <text x="336" y="470" fill="#E6EDF3">{"lang": "en"}</text>
+
+      <!-- Row 2 -->
+      <text x="94" y="494" fill="#79C0FF" text-anchor="end">2</text>
+      <text x="124" y="494" fill="#A5D6FF">[0.5, 0.6, 0.7, 0.8]</text>
+      <text x="336" y="494" fill="#E6EDF3">{"lang": "zh"}</text>
+    </g>
+  </g>
+</svg>
