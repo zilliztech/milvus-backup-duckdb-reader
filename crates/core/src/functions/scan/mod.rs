@@ -54,7 +54,7 @@ use super::output::{backup_dir, constant_string, normalize_root, optional_bool, 
 use cursor::TaskCursor;
 use sink::logical_type_for;
 
-pub(crate) struct ScanFunction {
+struct ScanFunction {
     at_path: bool,
 }
 
@@ -64,7 +64,7 @@ const CHUNK_ROWS: usize = 2048;
 
 // --- bind-time data ---------------------------------------------------------
 
-pub(crate) struct BindData {
+struct BindData {
     /// Declared output columns in order: system columns first (when
     /// requested), then user fields in schema order.
     columns: Vec<OutputColumn>,
@@ -76,14 +76,14 @@ pub(crate) struct BindData {
     dir: String,
 }
 
-pub(super) struct OutputColumn {
-    pub(super) name: String,
-    pub(super) source: ColumnSource,
-    pub(super) target: TargetKind,
+struct OutputColumn {
+    name: String,
+    source: ColumnSource,
+    target: TargetKind,
 }
 
 #[derive(Clone)]
-pub(super) enum ColumnSource {
+enum ColumnSource {
     /// Field 0 (RowID), exposed by `include_system`.
     RowId,
     /// Field 1 (Timestamp), exposed by `include_system`.
@@ -92,7 +92,7 @@ pub(super) enum ColumnSource {
 }
 
 impl ColumnSource {
-    pub(super) fn field_id(&self) -> i64 {
+    fn field_id(&self) -> i64 {
         match self {
             ColumnSource::RowId => 0,
             ColumnSource::Timestamp => 1,
@@ -103,7 +103,7 @@ impl ColumnSource {
 
 // --- duckdb-neo plumbing ----------------------------------------------------
 
-pub(crate) struct GlobalState {
+struct GlobalState {
     /// Data segments sorted by segment id for deterministic claiming; L0
     /// segments are collection-wide tombstone sources, not splits.
     splits: Vec<SegmentSplit>,
@@ -116,7 +116,7 @@ pub(crate) struct GlobalState {
     global_tombstones: Option<Arc<Tombstones>>,
 }
 
-pub(crate) struct LocalState {
+struct LocalState {
     task_index: Option<usize>,
     cursor: Option<TaskCursor>,
 }
@@ -410,7 +410,7 @@ fn bind_impl(
 }
 
 /// Build a tombstone map from a set of backup-relative deltalog candidate lists.
-pub(super) fn load_tombstones(
+fn load_tombstones(
     fs: &FileSystem<'_>,
     dir: &str,
     delta_sources: &[Vec<String>],
@@ -431,7 +431,7 @@ pub(super) fn load_tombstones(
 
 // --- registration -----------------------------------------------------------
 
-pub(crate) fn register(extension: &Extension) -> Result<()> {
+pub(super) fn register(extension: &Extension) -> Result<()> {
     TableFunctionBuilder::new(
         "milvus_backup_scan",
         SignatureBuilder::new()

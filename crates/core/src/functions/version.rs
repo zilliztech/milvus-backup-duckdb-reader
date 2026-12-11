@@ -6,7 +6,7 @@ use duckdb_neo::{
     vector::Vector,
 };
 
-pub(crate) fn register(extension: &Extension) -> Result<()> {
+pub(super) fn register(extension: &Extension) -> Result<()> {
     MicroScalar::with_signature(
         "milvus_backup_version",
         SignatureBuilder::new()

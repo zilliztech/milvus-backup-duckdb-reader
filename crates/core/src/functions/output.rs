@@ -14,7 +14,7 @@ use duckdb_neo::{
 
 /// Path of a backup directory inside a backup root, rejecting names that
 /// could escape the root (`..`, path separators).
-pub(crate) fn backup_dir(root: &str, backup_name: &str) -> Result<String> {
+pub(super) fn backup_dir(root: &str, backup_name: &str) -> Result<String> {
     if backup_name.is_empty()
         || backup_name == "."
         || backup_name == ".."
@@ -28,7 +28,7 @@ pub(crate) fn backup_dir(root: &str, backup_name: &str) -> Result<String> {
     Ok(format!("{root}/{backup_name}"))
 }
 
-pub(crate) fn normalize_root(root: String) -> String {
+pub(super) fn normalize_root(root: String) -> String {
     let trimmed = root.trim_end_matches('/');
     if trimmed.is_empty() {
         "/".to_string()
@@ -37,7 +37,7 @@ pub(crate) fn normalize_root(root: String) -> String {
     }
 }
 
-pub(crate) fn constant_string(
+pub(super) fn constant_string(
     arguments: &BindArguments<'_>,
     index: usize,
     name: &str,
@@ -57,7 +57,7 @@ pub(crate) fn constant_string(
 }
 
 /// Named boolean option; absent argument falls back to `default`, explicit NULL errors.
-pub(crate) fn optional_bool(
+pub(super) fn optional_bool(
     arguments: &BindArguments<'_>,
     index: usize,
     name: &str,
@@ -78,7 +78,7 @@ pub(crate) fn optional_bool(
 // --- DataChunk vector helpers -----------------------------------------------
 
 /// Write a single-row scalar column value (or NULL) at column `index`.
-pub(crate) fn write_scalar<T: WritableNativeElement<Write = T>>(
+pub(super) fn write_scalar<T: WritableNativeElement<Write = T>>(
     output: &mut DataChunk<'_>,
     index: usize,
     value: Option<T>,
@@ -89,7 +89,7 @@ pub(crate) fn write_scalar<T: WritableNativeElement<Write = T>>(
 }
 
 /// Write a single-row `VARCHAR` column value (or NULL) at column `index`.
-pub(crate) fn write_str(
+pub(super) fn write_str(
     output: &mut DataChunk<'_>,
     index: usize,
     value: Option<&str>,
@@ -100,7 +100,7 @@ pub(crate) fn write_str(
 }
 
 /// Write a single-row `LIST<T>` column value (or NULL) at column `index`.
-pub(crate) fn write_list<T, V>(
+pub(super) fn write_list<T, V>(
     output: &mut DataChunk<'_>,
     index: usize,
     values: Option<&[T]>,
@@ -127,7 +127,7 @@ where
 }
 
 /// Resize one projected output vector.
-pub(crate) fn set_column_size(
+pub(super) fn set_column_size(
     output: &mut DataChunk<'_>,
     out_index: usize,
     size: usize,

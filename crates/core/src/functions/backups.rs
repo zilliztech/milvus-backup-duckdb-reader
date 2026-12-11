@@ -37,18 +37,18 @@ use crate::backup::meta::{
 
 use super::output::{constant_string, normalize_root, write_list, write_scalar, write_str};
 
-pub(crate) struct BackupsFunction;
+struct BackupsFunction;
 
-pub(crate) struct BindData {
+struct BindData {
     root: String,
 }
 
-pub(crate) struct GlobalState {
+struct GlobalState {
     backup_dirs: Vec<String>,
     next_backup: AtomicUsize,
 }
 
-pub(crate) struct LocalState {
+struct LocalState {
     /// Sorted index of the backup emitted by this worker's latest `exec` call.
     batch_index: Option<usize>,
 }
@@ -300,7 +300,7 @@ impl BackupRow {
     }
 }
 
-pub(crate) fn register(extension: &Extension) -> Result<()> {
+pub(super) fn register(extension: &Extension) -> Result<()> {
     TableFunctionBuilder::new(
         "milvus_backups",
         SignatureBuilder::new()

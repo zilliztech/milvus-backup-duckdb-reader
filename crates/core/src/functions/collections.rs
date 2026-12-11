@@ -40,16 +40,16 @@ use super::output::{
     backup_dir, constant_string, normalize_root, write_list, write_scalar, write_str,
 };
 
-pub(crate) struct CollectionsFunction {
+struct CollectionsFunction {
     at_path: bool,
 }
 
-pub(crate) struct BindData {
+struct BindData {
     dir: String,
     provided_name: Option<String>,
 }
 
-pub(crate) struct GlobalState {
+struct GlobalState {
     backup_name: Option<String>,
     backup_timestamp: Option<u64>,
     colls: Vec<CollectionMeta>,
@@ -57,7 +57,7 @@ pub(crate) struct GlobalState {
     next_collection: AtomicUsize,
 }
 
-pub(crate) struct LocalState {
+struct LocalState {
     /// Index of the collection emitted by this worker's latest `exec` call.
     batch_index: Option<usize>,
 }
@@ -334,7 +334,7 @@ impl<'a> CollectionRow<'a> {
     }
 }
 
-pub(crate) fn register(extension: &Extension) -> Result<()> {
+pub(super) fn register(extension: &Extension) -> Result<()> {
     TableFunctionBuilder::new(
         "milvus_backup_collections",
         SignatureBuilder::new()
