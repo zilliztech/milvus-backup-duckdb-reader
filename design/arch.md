@@ -34,9 +34,9 @@ Every table function in this extension maps onto DuckDB's four execution callbac
 | DuckDB Phase | Execution Frequency | Standard Responsibility | Target Behavior in `milvus_backup_scan` |
 | --- | --- | --- | --- |
 | **1. `bind` → `BindData`** | Once at compile/plan time (also runs on `EXPLAIN` / `DESCRIBE`) | Read top-level schema metadata only; declare output columns and cardinality estimate; avoid heavy data/manifest I/O | Read `backup_meta.json` + `collection_meta.json`, resolve collection schema (`TargetKind`), record lightweight backup/collection handles |
-| **2. `init_global_state` → `GlobalState`** | Once when execution actually starts (`InitColumnData` projection is now known) | Expand manifest/split queue (`AtomicUsize`), initialize shared cross-split state, configure `max_threads` | Enumerate `SegmentSplit` queue (reading Snapshot Avro manifests here rather than in `bind`) and load **collection-wide L0 tombstones** |
-| **3. `init_local_state` + `claim_batch` → `LocalState`** | Per worker thread, lock-free | Claim one split from `GlobalState`; hold thread-private file handles, page decoders, and scratch buffers | Claim one `SegmentSplit`, load **segment-local deltalogs**, and open projected column cursors (`TaskCursor`) |
-| **4. `exec` → `&mut DataChunk`** | Repeatedly pulled per worker (up to 2,048 rows per call; `0` signals split EOF) | Decode columnar pages, apply delete mask, copy slices directly into DuckDB `Vector`s | Advance `TaskCursor` in lockstep, filter via L0 + segment tombstones, write surviving values into columnar `DataChunk` vectors |
+| **2. `init_global_state` → `GlobalState`** | Once when execution actually starts (`InitColumnData` projection is now known) | Expand manifest/split queue (`AtomicUsize`), initialize shared cross-split state, configure `max_threads` | Enumerate `DataSegment` queue (reading Snapshot Avro manifests here rather than in `bind`) and load **collection-wide L0 tombstones** |
+| **3. `init_local_state` + `claim_batch` → `LocalState`** | Per worker thread, lock-free | Claim one split from `GlobalState`; hold thread-private file handles, page decoders, and scratch buffers | Claim one `DataSegment`, load **segment-local deltalogs**, and open projected column cursors (`SegmentCursor`) |
+| **4. `exec` → `&mut DataChunk`** | Repeatedly pulled per worker (up to 2,048 rows per call; `0` signals split EOF) | Decode columnar pages, apply delete mask, copy slices directly into DuckDB `Vector`s | Advance `SegmentCursor` in lockstep, filter via L0 + segment tombstones, write surviving values into columnar `DataChunk` vectors |
 
 ---
 
@@ -48,18 +48,18 @@ The entire codebase rests on five domain abstractions:
    - Abstracts *where* bytes live (local disk, `s3://` range requests via `httpfs`, or in-memory test buffers) and *how* Parquet payloads are framed (whole `.parquet` files in storage v2/v3 vs `[offset, offset + len)` slices inside storage-v1 `0xfffabc` event envelopes).
    - Parquet and Avro decoders operate exclusively on `FileView` and never know whether they are reading an S3 object or an embedded v1 event.
 
-2. **`SegmentSplit` & `Tombstones` — Format-Agnostic Scan Inputs**
+2. **`DataSegment` & `Tombstones` — Format-Agnostic Scan Inputs**
    - Normalizes Milvus 2.x binlog metadata (`meta/*.json` + candidate path reconstruction) and Milvus 3.0 snapshot bundles (`SnapshotMetadata` JSON → per-segment Avro manifests → `milvus-storage` manifests) into two uniform structures:
-     - `SegmentSplit`: one segment's candidate insert files (`SegmentFile { candidates, declared_field_id }`) and segment-local delta files — the unit of parallel work claimed by DuckDB threads.
+     - `DataSegment`: one segment's candidate insert files (`SegmentFile { candidates, declared }`) and segment-local delta files — the unit of parallel work claimed by DuckDB threads.
      - `Tombstones`: `HashMap<Pk, u64>` storing the maximum delete TSO per primary key. Because Milvus TSOs are monotonic per key, all three physical deltalog formats collapse into one predicate: a row `(pk, insert_ts)` is suppressed iff `delete_ts > insert_ts`.
 
 3. **`ChunkReader` → `Page` / `ColumnData` — Minimal Dremel Columnar Decoder**
    - Pure-Rust Thrift compact footer parser, RLE/bit-packing hybrid decoder, and DataPage v1/v2 + dictionary reader (`ZSTD`, `SNAPPY`, `UNCOMPRESSED`).
    - Exposes physical Parquet values + `(def_levels, rep_levels)` without pulling in `arrow-rs` / `parquet` crate weight or C++ dependencies, keeping native and `wasm32` builds small and fast.
 
-4. **`TaskCursor` / `ColumnCursor` — Cross-File Lockstep Zipper**
+4. **`SegmentCursor` / `ColumnCursor` — Cross-File Lockstep Zipper**
    - Within a single Milvus segment, field A may span two v1 envelope files, fields B and C may share one v2/v3 column-group Parquet file, field D may be absent due to schema evolution (`AllNull`), field E may be pruned by projection pushdown (`AllNull`), and hidden `(pk, __timestamp)` cursors may run alongside user columns for delete filtering.
-   - `TaskCursor` drives all active `ColumnCursor`s in strict row-number lockstep and raises an error immediately if any field log ends prematurely.
+   - `SegmentCursor` drives all active `ColumnCursor`s in strict row-number lockstep and raises an error immediately if any field log ends prematurely.
 
 5. **`TargetKind` — Schema-Authoritative Type Bridge**
    - Parquet physical types alone cannot distinguish Milvus semantics (`FloatVector`, `SparseFloatVector`, `VarChar`, `JSON`, `Text`, and `Geometry` are all stored as Parquet `BYTE_ARRAY`; `Int8`/`Int16` are stored as `INT32`).
@@ -69,7 +69,7 @@ The entire codebase rests on five domain abstractions:
 
 ### 4. Target Module Architecture & Dependency DAG
 
-Notice there is **no `plan.rs`**: DuckDB owns query planning, while L2 (`meta` + `snapshot`) owns **backup metadata & split discovery**. Every dependency edge points strictly downward (DAG):
+Notice there is **no `plan.rs`**: DuckDB owns query planning, while L2 (`meta` + `snapshot`) owns **backup metadata & segment discovery**. Every dependency edge points strictly downward (DAG):
 
 ```mermaid
 flowchart TD
@@ -78,7 +78,7 @@ flowchart TD
         Bkp["functions/backups.rs"]
         Col["functions/collections.rs"]
         ScanMod["functions/scan/mod.rs (bind + callbacks)"]
-        ScanCur["functions/scan/cursor.rs (TaskCursor + lockstep)"]
+        ScanCur["functions/scan/cursor.rs (SegmentCursor + lockstep)"]
         ScanDec["functions/scan/decode.rs (Dremel LIST + LOB + Sparse)"]
         ScanSink["functions/scan/sink.rs (DataChunk vector writers)"]
         Out["functions/output.rs (shared bind & vector helpers)"]
@@ -90,8 +90,8 @@ flowchart TD
         ScanSink --> Out
     end
 
-    subgraph L2["L2: backup/ — Backup Metadata, Splits & Segment Resolution"]
-        Meta["backup/meta.rs (JSON models + unified stats & splits)"]
+    subgraph L2["L2: backup/ — Backup Metadata, Segments & Field Attribution"]
+        Meta["backup/meta.rs (JSON models + unified stats & segments)"]
         Seg["backup/segment.rs (ResolvedSegment & 4-tier field_id)"]
         Snap["backup/snapshot.rs (3.0 bundle & manifest walker)"]
         Paths["backup/paths.rs (source key -> backup path candidates)"]
@@ -132,7 +132,7 @@ flowchart TD
 
 #### Why This Layering Eliminates Current Structural Smells
 - **Breaks `binlog → parquet` inversion**: Moving `BlockSource` and `FileView` from `parquet/mod.rs` into `io.rs` puts container framing (`binlog.rs`) and columnar decoding (`parquet/`) on equal footing above `io.rs`.
-- **Breaks `snapshot ↔ meta` and `snapshot → scan` cycles**: Moving generic `read_required` / `parse_json` helpers into `io.rs` and defining `SegmentSplit` / `SegmentFile` in L2 allows `snapshot.rs` to depend *only* on `io` + `avro`, with `meta.rs` calling `snapshot.rs` one-way.
+- **Breaks `snapshot ↔ meta` and `snapshot → scan` cycles**: Moving generic `read_required` / `parse_json` helpers into `io.rs` and defining `DataSegment` / `SegmentFile` in L2 allows `snapshot.rs` to depend *only* on `io` + `avro`, with `meta.rs` calling `snapshot.rs` one-way.
 - **Splits the 1,873-line `scan.rs` monolith**: `functions/scan/` becomes a directory matching the Read operator's internal pipeline (`mod.rs` lifecycle & registration, `cursor.rs` segment alignment, `decode.rs` logical decoding, `sink.rs` DuckDB vector writing), while keeping the one-function-per-entry convention under `crates/core/src/functions/`.
 
 ---
@@ -205,9 +205,9 @@ The hardest maintenance burden in this repository is preserving compatibility ac
 | DuckDB 阶段 | 调用时机与频率 | 标准职责边界 | `milvus_backup_scan` 目标行为 |
 | --- | --- | --- | --- |
 | **1. `bind` → `BindData`** | SQL 编译/规划期单线程跑一次（`EXPLAIN` / `DESCRIBE` 也会触发） | 只读顶层 Schema 元数据，声明输出列名/类型与行数预估；**严禁重度 I/O** | 仅读取 `backup_meta.json` 与 `collection_meta.json`，解析 `TargetKind` 输出列定义，记录轻量级定位信息 |
-| **2. `init_global_state` → `GlobalState`** | 查询真正启动执行时单线程跑一次（此时 `InitColumnData` 投影列已知） | 展开分片文件队列（`AtomicUsize` 抢任务游标）、构建跨分片共享状态、计算 `max_threads` | 展开 `SegmentSplit` 列表（Snapshot 模式下在此处读取 `.avro` Manifest 而非 `bind` 阶段），加载**跨分片共享的 Collection 级 L0 Tombstones** |
-| **3. `init_local_state` + `claim_batch` → `LocalState`** | 每个 Worker 线程独立持有一份，全程无锁 | 从全局队列原子认领一个分片；维护线程私有的文件句柄、解压缓冲与游标 | 认领一个 `SegmentSplit`，按需加载**该 Segment 私有的局部 deltalog**，打开投影列构建 `TaskCursor` |
-| **4. `exec` → `&mut DataChunk`** | Worker 线程循环被拉取（每次最多填 2,048 行，填 `0` 行代表当前分片读完） | 解码列式 Page，套用删除掩码，批量切片写入 DuckDB `Vector` | 锁步推进 `TaskCursor`，联合 L0 + Segment 局部 Tombstone 过滤，将存活数据批量写入列式 `DataChunk` |
+| **2. `init_global_state` → `GlobalState`** | 查询真正启动执行时单线程跑一次（此时 `InitColumnData` 投影列已知） | 展开分片文件队列（`AtomicUsize` 抢任务游标）、构建跨分片共享状态、计算 `max_threads` | 展开 `DataSegment` 列表（Snapshot 模式下在此处读取 `.avro` Manifest 而非 `bind` 阶段），加载**跨分片共享的 Collection 级 L0 Tombstones** |
+| **3. `init_local_state` + `claim_batch` → `LocalState`** | 每个 Worker 线程独立持有一份，全程无锁 | 从全局队列原子认领一个分片；维护线程私有的文件句柄、解压缓冲与游标 | 认领一个 `DataSegment`，按需加载**该 Segment 私有的局部 deltalog**，打开投影列构建 `SegmentCursor` |
+| **4. `exec` → `&mut DataChunk`** | Worker 线程循环被拉取（每次最多填 2,048 行，填 `0` 行代表当前分片读完） | 解码列式 Page，套用删除掩码，批量切片写入 DuckDB `Vector` | 锁步推进 `SegmentCursor`，联合 L0 + Segment 局部 Tombstone 过滤，将存活数据批量写入列式 `DataChunk` |
 
 ---
 
@@ -219,18 +219,18 @@ The hardest maintenance burden in this repository is preserving compatibility ac
    - 同时抹平**存储介质差异**（本地文件、`httpfs` 的 S3 Range 请求、单测内存 `Vec<u8>`）与**容器封装差异**（Storage v2/v3 的裸 `.parquet` 文件 vs Storage v1 `0xfffabc` 信封内部某一段 `[offset, offset + len)` 的内嵌 Parquet payload）。
    - 上层 Parquet 与 Avro 解码器只面向 `FileView` 编程，完全感知不到底层是本地磁盘、S3 还是信封切片。
 
-2. **`SegmentSplit` 与 `Tombstones` —— 抹平两代备份格式的物理扫描输入**
+2. **`DataSegment` 与 `Tombstones` —— 抹平两代备份格式的物理扫描输入**
    - 将 Milvus 2.x 的 `meta/*.json`（含源集群路径候选重定位）与 Milvus 3.0 Snapshot 的 `SnapshotMetadata → Avro SegmentManifest → milvus-storage Manifest` 统一收敛为两类执行输入：
-     - `SegmentSplit`：单个 Segment 下的待读插入文件列表（`SegmentFile { candidates, declared_field_id }`）及局部删除日志列表——对应 DuckDB 多线程并行的最小认领单元。
+     - `DataSegment`：单个 Segment 下的待读插入文件列表（`SegmentFile { candidates, declared }`）及局部删除日志列表——对应 DuckDB 多线程并行的最小认领单元。
      - `Tombstones`：`HashMap<Pk, u64>`，记录每个主键的最大删除 TSO。利用同一主键 TSO 单调递增的性质，把 3 种物理 deltalog 形态压缩为唯一判定式：`delete_ts > insert_ts`。
 
 3. **`ChunkReader` → `Page` / `ColumnData` —— 极简纯 Rust Dremel 列块解码器**
    - 自包含的 Thrift Compact Footer 解析器、RLE/Bit-Packing 混合解码器与 DataPage v1/v2 + Dictionary 读取器（支持 `ZSTD`、`SNAPPY`、`UNCOMPRESSED`）。
    - 只暴露 Parquet 物理类型与 `(def_levels, rep_levels)`，不引入庞大的 `arrow-rs` 或 C++ 依赖，保证原生扩展与 `wasm32` 产物体积精简。
 
-4. **`TaskCursor` / `ColumnCursor` —— 跨文件多列锁步拉链游标**
+4. **`SegmentCursor` / `ColumnCursor` —— 跨文件多列锁步拉链游标**
    - 同一 Segment 内：字段 A 可能跨 2 个 v1 信封文件，字段 B/C 可能共享同一个 v2/v3 列组 Parquet 文件，字段 D 因动态加列（Schema Evolution）不存在文件（`AllNull`），字段 E 因投影下推被裁剪（`AllNull`），同时尾部还可能挂载隐藏的 `(pk, __timestamp)` 过滤游标。
-   - `TaskCursor` 驱动所有列按行号严格锁步前进（lockstep），一旦任意数据列提前耗尽立即报错拦截损坏分片。
+   - `SegmentCursor` 驱动所有列按行号严格锁步前进（lockstep），一旦任意数据列提前耗尽立即报错拦截损坏分片。
 
 5. **`TargetKind` —— 以 Collection Schema 为权威的类型桥接器**
    - Parquet 物理类型无法区分 Milvus 业务语义（如 `FloatVector`、`SparseFloatVector`、`VarChar`、`JSON`、`Text`、`Geometry` 在 Parquet 底层全是 `BYTE_ARRAY`；`Int8`/`Int16` 全是 `INT32`）。
@@ -240,12 +240,12 @@ The hardest maintenance burden in this repository is preserving compatibility ac
 
 ### 4. 目标模块分层与单向依赖图（无需 `plan.rs`）
 
-这里**不设 `plan.rs`**：查询规划归 DuckDB，L2（`meta` + `snapshot`）的职责是**备份目录解析与分片清单发现（Metadata & Split Discovery）**。所有模块遵循严格自底向上的有向无环依赖（DAG）：
+这里**不设 `plan.rs`**：查询规划归 DuckDB，L2（`meta` + `snapshot`）的职责是**备份目录解析与 Segment 清单发现（Metadata & Segment Discovery）**。所有模块遵循严格自底向上的有向无环依赖（DAG）：
 
 | 层级 | 模块 | 核心职责与依赖边界 |
 | --- | --- | --- |
 | **L3：DuckDB Read 算子层（`functions/`）** | `functions/{version,backups,collections,output}.rs`、`functions/scan/{mod,cursor,decode,sink}.rs` | 统一由 `functions/mod.rs` 注册 DuckDB 函数并实现四阶段回调。`scan/` 按生命周期拆为入口注册（`mod`）、锁步游标（`cursor`）、逻辑解码（`decode`）、向量写入（`sink`）；共用 `output.rs` 写入与参数辅助 |
-| **L2：备份元数据与分片发现层（`backup/`）** | `backup/{meta,segment,snapshot,paths,schema}.rs` | 解析备份目录、执行单遍分片打开与四级 `field_id` 归属（`segment.rs`），向 L3 提供**统计信息**与 **`SegmentSplit` 分片文件清单**。`snapshot.rs` 仅依赖 `io` + `format/avro`，由 `meta.rs` 单向调用 |
+| **L2：备份元数据与 Segment 发现层（`backup/`）** | `backup/{meta,segment,snapshot,paths,schema}.rs` | 解析备份目录、执行单遍 Segment 打开与四级 `field_id` 归属（`segment.rs`），向 L3 提供**统计信息**与 **`DataSegment` 清单**。`snapshot.rs` 仅依赖 `io` + `format/avro`，由 `meta.rs` 单向调用 |
 | **L1：单文件物理格式层（`format/`）** | `format/parquet/`、`format/{avro,binlog,tombstone}.rs` | 纯单文件/字节流解码器，不感知备份目录结构或 DuckDB 表函数，仅依赖 L0 |
 | **L0：基础 I/O 与错误原语层** | `io.rs` | 提供 `BlockSource`、`FileView` 以及通用 `FileSystem` 字节/JSON 读取辅助，解除 `binlog → parquet` 的倒挂依赖 |
 

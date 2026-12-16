@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use duckdb_neo::{Error, Result, data_chunk::DataChunk, file::FileSystem};
 
-use crate::backup::meta::SegmentSplit;
+use crate::backup::meta::DataSegment;
 use crate::backup::schema::{self, TargetKind};
 use crate::backup::segment::{FieldChunk, ResolvedSegment};
 use crate::format::parquet::{self, ChunkReader, Values};
@@ -21,7 +21,7 @@ use super::{ColumnSource, OutputColumn, load_tombstones};
 /// fields without files or unprojected columns), plus pk/timestamp cursors when
 /// delete filtering is active. Filter cursors are appended after the declared
 /// columns.
-pub(super) struct TaskCursor {
+pub(super) struct SegmentCursor {
     segment_id: i64,
     columns: Vec<ColumnCursor>,
     /// Remaining rows to emit when every active cursor in `columns` is
@@ -31,34 +31,34 @@ pub(super) struct TaskCursor {
     /// Indices into `columns` of the (pk, ts) filter cursors.
     filter: Option<(usize, usize)>,
     /// Tombstones belonging strictly to this segment, loaded lazily when the
-    /// worker claims the split and dropped once the split finishes.
-    local_tombstones: Option<Tombstones>,
+    /// worker claims the segment and dropped once the segment finishes.
+    segment_tombstones: Option<Tombstones>,
     /// Reusable selection buffer of surviving relative row offsets.
     selection_buf: Vec<usize>,
 }
 
-impl TaskCursor {
+impl SegmentCursor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         fs: &FileSystem<'_>,
         dir: &str,
         declared_columns: &[OutputColumn],
         pk_field_id: Option<i64>,
-        split: &SegmentSplit,
+        segment: &DataSegment,
         projected: &[usize],
         apply_deletes: bool,
-        global_tombstones: Option<&Tombstones>,
+        l0_tombstones: Option<&Tombstones>,
     ) -> Result<Self> {
-        let local_tombstones = if apply_deletes && !split.delta_sources.is_empty() {
-            let loaded = load_tombstones(fs, dir, &split.delta_sources)?;
+        let segment_tombstones = if apply_deletes && !segment.deltalogs.is_empty() {
+            let loaded = load_tombstones(fs, dir, &segment.deltalogs)?;
             (!loaded.is_empty()).then_some(loaded)
         } else {
             None
         };
         let filtering = apply_deletes
-            && (global_tombstones.is_some_and(|t| !t.is_empty()) || local_tombstones.is_some());
+            && (l0_tombstones.is_some_and(|t| !t.is_empty()) || segment_tombstones.is_some());
 
-        let resolved = ResolvedSegment::open(fs, dir, &split.files)?;
+        let resolved = ResolvedSegment::open(fs, dir, &segment.files)?;
 
         let mut columns: Vec<ColumnCursor> = Vec::with_capacity(declared_columns.len() + 2);
         let mut filter: Option<(usize, usize)> = None;
@@ -86,7 +86,7 @@ impl TaskCursor {
                 .ok_or_else(|| {
                     Error::invalid_input(format!(
                         "segment {}: primary key field {pk_field_id} is not in the schema",
-                        split.segment_id
+                        segment.segment_id
                     ))
                 })?;
             let pk_column = OutputColumn {
@@ -103,14 +103,14 @@ impl TaskCursor {
             if matches!(pk_cursor, ColumnCursor::AllNull) {
                 return Err(Error::invalid_input(format!(
                     "segment {}: primary key field {pk_field_id} has no binlog file",
-                    split.segment_id
+                    segment.segment_id
                 )));
             }
             let ts_cursor = build_column_cursor(&resolved, &ts_column);
             if matches!(ts_cursor, ColumnCursor::AllNull) {
                 return Err(Error::invalid_input(format!(
                     "segment {}: has delete logs to apply but no timestamp log (field 1)",
-                    split.segment_id
+                    segment.segment_id
                 )));
             }
             filter = Some((columns.len(), columns.len() + 1));
@@ -127,24 +127,24 @@ impl TaskCursor {
             resolved.num_rows()
         };
 
-        Ok(TaskCursor {
-            segment_id: split.segment_id,
+        Ok(SegmentCursor {
+            segment_id: segment.segment_id,
             columns,
             null_only_remaining,
             filter,
-            local_tombstones,
+            segment_tombstones,
             selection_buf: Vec::new(),
         })
     }
 
     /// Fill `output` with up to `max_rows` surviving rows written directly from
     /// each column's current [`ColumnBatch`]. Returns `0` only when the entire
-    /// segment split is exhausted.
+    /// segment is exhausted.
     pub(super) fn fill_chunk(
         &mut self,
         declared_columns: &[OutputColumn],
         projection: &[usize],
-        global_tombstones: Option<&Tombstones>,
+        l0_tombstones: Option<&Tombstones>,
         output: &mut DataChunk<'_>,
         max_rows: usize,
     ) -> Result<usize> {
@@ -202,8 +202,8 @@ impl TaskCursor {
                         pk_batch,
                         ts_batch,
                         offset,
-                        global_tombstones,
-                        self.local_tombstones.as_ref(),
+                        l0_tombstones,
+                        self.segment_tombstones.as_ref(),
                     ) {
                         self.selection_buf.push(offset);
                     }
@@ -286,8 +286,8 @@ fn row_is_deleted(
     pk_batch: &FlatBatch,
     ts_batch: &FlatBatch,
     offset: usize,
-    global: Option<&Tombstones>,
-    local: Option<&Tombstones>,
+    l0: Option<&Tombstones>,
+    segment: Option<&Tombstones>,
 ) -> bool {
     let Some(ts_val_idx) = ts_batch.value_index(ts_batch.pos + offset) else {
         return false;
@@ -308,8 +308,8 @@ fn row_is_deleted(
             let Some(&id) = ids.get(pk_val_idx) else {
                 return false;
             };
-            global.is_some_and(|t| t.is_deleted_int(id, insert_ts))
-                || local.is_some_and(|t| t.is_deleted_int(id, insert_ts))
+            l0.is_some_and(|t| t.is_deleted_int(id, insert_ts))
+                || segment.is_some_and(|t| t.is_deleted_int(id, insert_ts))
         }
         Values::Bytes { .. } => {
             let Ok(bytes) = bytes_slice(&pk_batch.values, pk_val_idx, "pk") else {
@@ -318,8 +318,8 @@ fn row_is_deleted(
             let Ok(text) = std::str::from_utf8(bytes) else {
                 return false;
             };
-            global.is_some_and(|t| t.is_deleted_str(text, insert_ts))
-                || local.is_some_and(|t| t.is_deleted_str(text, insert_ts))
+            l0.is_some_and(|t| t.is_deleted_str(text, insert_ts))
+                || segment.is_some_and(|t| t.is_deleted_str(text, insert_ts))
         }
         _ => false,
     }

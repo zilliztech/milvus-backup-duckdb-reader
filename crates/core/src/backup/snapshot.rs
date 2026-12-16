@@ -169,15 +169,16 @@ pub(crate) struct SnapshotSegment {
     pub(crate) segment_id: i64,
     pub(crate) files: Vec<SnapshotFile>,
     /// Segment-local deltalog paths (relative to the backup directory).
-    pub(crate) delta_sources: Vec<String>,
+    pub(crate) deltalogs: Vec<String>,
 }
 
-/// The segment splits and collection-level L0 delta log paths derived from a
+/// The data segments and collection-wide L0 delta log paths derived from a
 /// snapshot bundle.
-pub(crate) struct SnapshotSplits {
+pub(crate) struct SnapshotData {
     pub(crate) segments: Vec<SnapshotSegment>,
-    /// Collection-level L0 (or insert-less) deltalog paths applied to all segments.
-    pub(crate) global_delta_sources: Vec<String>,
+    /// Collection-wide L0 (and insert-less segment) deltalog paths applied to
+    /// all segments.
+    pub(crate) l0_deltalogs: Vec<String>,
     pub(crate) estimated_rows: u64,
 }
 
@@ -238,13 +239,13 @@ fn normalize_key(key: &str) -> &str {
     key
 }
 
-/// Discover segment splits, deltalog paths, and row estimate from a snapshot
+/// Discover data segments, deltalog paths, and row estimate from a snapshot
 /// bundle's segment manifests.
-pub(crate) fn collect_splits(
+pub(crate) fn collect_data(
     fs: &FileSystem<'_>,
     dir: &str,
     bundle: &LoadedBundle,
-) -> Result<SnapshotSplits> {
+) -> Result<SnapshotData> {
     // segment_id -> milvus-storage manifest reference (storage v2/v3).
     let storage_manifests: HashMap<i64, &str> = bundle
         .metadata
@@ -256,7 +257,7 @@ pub(crate) fn collect_splits(
         .collect();
 
     let mut segments = Vec::new();
-    let mut global_delta_sources: Vec<String> = Vec::new();
+    let mut l0_deltalogs: Vec<String> = Vec::new();
     let mut estimated_rows = 0u64;
 
     for manifest_path in &bundle.metadata.manifest_list {
@@ -287,11 +288,8 @@ pub(crate) fn collect_splits(
         let is_l0 = segment.segment_level == SEGMENT_LEVEL_L0;
         if is_l0 || (!is_v3 && segment.binlogs.is_empty()) {
             for resolved in seg_deltas {
-                if !global_delta_sources
-                    .iter()
-                    .any(|existing| existing == &resolved)
-                {
-                    global_delta_sources.push(resolved);
+                if !l0_deltalogs.iter().any(|existing| existing == &resolved) {
+                    l0_deltalogs.push(resolved);
                 }
             }
             continue;
@@ -326,14 +324,14 @@ pub(crate) fn collect_splits(
         segments.push(SnapshotSegment {
             segment_id: segment.segment_id,
             files,
-            delta_sources: seg_deltas,
+            deltalogs: seg_deltas,
         });
     }
 
     segments.sort_by_key(|segment| segment.segment_id);
-    Ok(SnapshotSplits {
+    Ok(SnapshotData {
         segments,
-        global_delta_sources,
+        l0_deltalogs,
         estimated_rows,
     })
 }
