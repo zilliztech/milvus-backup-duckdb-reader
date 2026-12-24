@@ -23,7 +23,6 @@ mod decode;
 mod sink;
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use duckdb_neo::{
@@ -182,9 +181,9 @@ struct GlobalState {
     rows_done: AtomicU64,
     estimated_rows: u64,
     /// Collection-wide L0 (and insert-less segment) tombstones shared across
-    /// all workers; segment-local deltalogs are loaded lazily per segment in
-    /// `LocalState`.
-    l0_tombstones: Option<Arc<Tombstones>>,
+    /// all workers (empty when no L0 deletes apply); segment-local deltalogs
+    /// are loaded lazily per segment in `LocalState`.
+    l0_tombstones: Tombstones,
 }
 
 struct LocalState {
@@ -299,11 +298,10 @@ impl TableFunctionCallbacks for ScanFunction {
             )));
         }
 
-        let l0_tombstones = if bind_data.apply_deletes && !data.l0_deltalogs.is_empty() {
-            let built = load_tombstones(&fs, &bind_data.dir, &data.l0_deltalogs)?;
-            (!built.is_empty()).then(|| Arc::new(built))
+        let l0_tombstones = if bind_data.apply_deletes {
+            load_tombstones(&fs, &bind_data.dir, &data.l0_deltalogs)?
         } else {
-            None
+            Tombstones::default()
         };
 
         Ok(Some(GlobalState {
@@ -379,7 +377,6 @@ impl TableFunctionCallbacks for ScanFunction {
             return Ok(());
         };
 
-        let l0_tombstones = global.l0_tombstones.as_deref();
         let cursor = match &mut local.cursor {
             Some(cursor) => cursor,
             cursor @ None => {
@@ -392,7 +389,7 @@ impl TableFunctionCallbacks for ScanFunction {
                     &global.segments[segment_index],
                     &global.projection,
                     bind_data.apply_deletes,
-                    l0_tombstones,
+                    &global.l0_tombstones,
                 )?)
             }
         };
@@ -400,7 +397,7 @@ impl TableFunctionCallbacks for ScanFunction {
         let rows = cursor.fill_chunk(
             &bind_data.columns,
             &global.projection,
-            l0_tombstones,
+            &global.l0_tombstones,
             output,
             CHUNK_ROWS,
         )?;

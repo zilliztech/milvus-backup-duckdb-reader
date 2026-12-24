@@ -30,9 +30,10 @@ pub(super) struct SegmentCursor {
     null_only_remaining: usize,
     /// Indices into `columns` of the (pk, ts) filter cursors.
     filter: Option<(usize, usize)>,
-    /// Tombstones belonging strictly to this segment, loaded lazily when the
-    /// worker claims the segment and dropped once the segment finishes.
-    segment_tombstones: Option<Tombstones>,
+    /// Tombstones belonging strictly to this segment (empty when none apply),
+    /// loaded lazily when the worker claims the segment and dropped once the
+    /// segment finishes.
+    segment_tombstones: Tombstones,
     /// Reusable selection buffer of surviving relative row offsets.
     selection_buf: Vec<usize>,
 }
@@ -47,16 +48,15 @@ impl SegmentCursor {
         segment: &DataSegment,
         projection: &Projection,
         apply_deletes: bool,
-        l0_tombstones: Option<&Tombstones>,
+        l0_tombstones: &Tombstones,
     ) -> Result<Self> {
-        let segment_tombstones = if apply_deletes && !segment.deltalogs.is_empty() {
-            let loaded = load_tombstones(fs, dir, &segment.deltalogs)?;
-            (!loaded.is_empty()).then_some(loaded)
+        let segment_tombstones = if apply_deletes {
+            load_tombstones(fs, dir, &segment.deltalogs)?
         } else {
-            None
+            Tombstones::default()
         };
         let filtering = apply_deletes
-            && (l0_tombstones.is_some_and(|t| !t.is_empty()) || segment_tombstones.is_some());
+            && (!l0_tombstones.is_empty() || !segment_tombstones.is_empty());
 
         let resolved = ResolvedSegment::open(fs, dir, &segment.files)?;
 
@@ -144,7 +144,7 @@ impl SegmentCursor {
         &mut self,
         declared_columns: &[OutputColumn],
         projection: &Projection,
-        l0_tombstones: Option<&Tombstones>,
+        l0_tombstones: &Tombstones,
         output: &mut DataChunk<'_>,
         max_rows: usize,
     ) -> Result<usize> {
@@ -212,7 +212,7 @@ impl SegmentCursor {
                         ts_batch,
                         offset,
                         l0_tombstones,
-                        self.segment_tombstones.as_ref(),
+                        &self.segment_tombstones,
                     ) {
                         self.selection_buf.push(offset);
                     }
@@ -299,8 +299,8 @@ fn row_is_deleted(
     pk_batch: &FlatBatch,
     ts_batch: &FlatBatch,
     offset: usize,
-    l0: Option<&Tombstones>,
-    segment: Option<&Tombstones>,
+    l0: &Tombstones,
+    segment: &Tombstones,
 ) -> bool {
     let Some(ts_val_idx) = ts_batch.value_index(ts_batch.pos + offset) else {
         return false;
@@ -321,8 +321,7 @@ fn row_is_deleted(
             let Some(&id) = ids.get(pk_val_idx) else {
                 return false;
             };
-            l0.is_some_and(|t| t.is_deleted_int(id, insert_ts))
-                || segment.is_some_and(|t| t.is_deleted_int(id, insert_ts))
+            l0.is_deleted_int(id, insert_ts) || segment.is_deleted_int(id, insert_ts)
         }
         Values::Bytes { .. } => {
             let Ok(bytes) = bytes_slice(&pk_batch.values, pk_val_idx, "pk") else {
@@ -331,8 +330,7 @@ fn row_is_deleted(
             let Ok(text) = std::str::from_utf8(bytes) else {
                 return false;
             };
-            l0.is_some_and(|t| t.is_deleted_str(text, insert_ts))
-                || segment.is_some_and(|t| t.is_deleted_str(text, insert_ts))
+            l0.is_deleted_str(text, insert_ts) || segment.is_deleted_str(text, insert_ts)
         }
         _ => false,
     }
