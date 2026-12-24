@@ -10,8 +10,9 @@
 //! * `bind`: reads only `backup_meta.json` and `collection_meta.json` to
 //!   declare output columns (`EXPLAIN` / `DESCRIBE` never open manifests or
 //!   segment metadata).
-//! * `init_global_state`: discovers data segments (including Snapshot Avro
-//!   manifests) and loads collection-level L0 tombstones shared across workers.
+//! * `init_global_state`: resolves the pushed-down column projection, discovers
+//!   data segments (including Snapshot Avro manifests), and loads
+//!   collection-level L0 tombstones shared across workers.
 //! * `claim_batch` + `exec`: workers claim one data segment at a time, lazily
 //!   load that segment's own deltalogs, stream Parquet pages through
 //!   [`cursor::SegmentCursor`], and write directly into DuckDB's `DataChunk` via
@@ -101,9 +102,79 @@ impl ColumnSource {
     }
 }
 
+/// One column slot in DuckDB's projected output chunk paired with its index in
+/// `BindData::columns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProjectedColumn {
+    /// Column position in DuckDB's output `DataChunk` (`0..projection.len()`).
+    output_index: usize,
+    /// Index into `BindData::columns` (the schema declared at `bind` time).
+    declared_index: usize,
+}
+
+/// Column projection pushed down by DuckDB for one scan.
+///
+/// Resolved once in `init_global_state` and shared across all worker threads
+/// via `GlobalState` so `exec` does not re-query FFI or reallocate per chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Projection {
+    /// Output slot -> declared column index in `BindData::columns`.
+    declared_indices: Vec<usize>,
+}
+
+impl Projection {
+    fn from_init(column_data: &InitColumnData<'_>, declared_count: usize) -> Result<Self> {
+        let count = column_data.count()?;
+        let mut declared_indices = Vec::with_capacity(count);
+        for output_index in 0..count {
+            declared_indices.push(column_data.get_column_index(output_index)?);
+        }
+        Self::new(declared_indices, declared_count)
+    }
+
+    fn new(declared_indices: Vec<usize>, declared_count: usize) -> Result<Self> {
+        for &declared_index in &declared_indices {
+            if declared_index >= declared_count {
+                return Err(Error::api_error(format!(
+                    "projected column index {declared_index} out of bounds for \
+                     {declared_count} declared columns"
+                )));
+            }
+        }
+        Ok(Self { declared_indices })
+    }
+
+    /// Whether `declared_index` (in `BindData::columns`) is requested by the query.
+    fn is_projected(&self, declared_index: usize) -> bool {
+        self.declared_indices.contains(&declared_index)
+    }
+
+    /// Iterate projected columns in DuckDB output order.
+    fn columns(&self) -> impl Iterator<Item = ProjectedColumn> + '_ {
+        self.declared_indices
+            .iter()
+            .enumerate()
+            .map(|(output_index, &declared_index)| ProjectedColumn {
+                output_index,
+                declared_index,
+            })
+    }
+
+    /// Mark every projected output column empty (0 rows), signaling to DuckDB
+    /// that the current batch (segment) has no more rows to produce.
+    fn clear_output(&self, output: &mut DataChunk<'_>) -> Result<()> {
+        for output_index in 0..self.declared_indices.len() {
+            set_column_size(output, output_index, 0)?;
+        }
+        Ok(())
+    }
+}
+
 // --- duckdb-neo plumbing ----------------------------------------------------
 
 struct GlobalState {
+    /// Column projection pushed down by DuckDB, resolved once for all workers.
+    projection: Projection,
     /// Data segments sorted by segment id for deterministic claiming; L0
     /// segments are collection-wide tombstone sources.
     segments: Vec<DataSegment>,
@@ -214,8 +285,9 @@ impl TableFunctionCallbacks for ScanFunction {
         &self,
         context: &Context,
         bind_data: &Self::BindData,
-        _column_data: InitColumnData<'_>,
+        column_data: InitColumnData<'_>,
     ) -> Result<Option<Self::GlobalState>> {
+        let projection = Projection::from_init(&column_data, bind_data.columns.len())?;
         let fs = FileSystem::new(context)?;
         let data = CollectionData::load(&fs, &bind_data.dir, &bind_data.data_source)?;
 
@@ -235,6 +307,7 @@ impl TableFunctionCallbacks for ScanFunction {
         };
 
         Ok(Some(GlobalState {
+            projection,
             segments: data.segments,
             next_segment: AtomicUsize::new(0),
             rows_done: AtomicU64::new(0),
@@ -289,7 +362,7 @@ impl TableFunctionCallbacks for ScanFunction {
         local_state: Option<&mut Self::LocalState>,
         global_state: Option<&Self::GlobalState>,
         output: &mut DataChunk<'_>,
-        column_info: ExecColumnInfo<'_>,
+        _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
         let Some(local) = local_state else {
             return Err(Error::api_error("scan local state missing"));
@@ -302,16 +375,9 @@ impl TableFunctionCallbacks for ScanFunction {
             .filter(|index| *index < global.segments.len())
         else {
             // Claimed past the end: nothing to produce.
-            for out_index in 0..column_info.count()? {
-                set_column_size(output, out_index, 0)?;
-            }
+            global.projection.clear_output(output)?;
             return Ok(());
         };
-
-        // Output position -> declared column index.
-        let projection: Vec<usize> = (0..column_info.count()?)
-            .map(|position| column_info.get_column_index(position))
-            .collect::<Result<Vec<_>>>()?;
 
         let l0_tombstones = global.l0_tombstones.as_deref();
         let cursor = match &mut local.cursor {
@@ -324,7 +390,7 @@ impl TableFunctionCallbacks for ScanFunction {
                     &bind_data.columns,
                     bind_data.pk_field_id,
                     &global.segments[segment_index],
-                    &projection,
+                    &global.projection,
                     bind_data.apply_deletes,
                     l0_tombstones,
                 )?)
@@ -333,15 +399,13 @@ impl TableFunctionCallbacks for ScanFunction {
 
         let rows = cursor.fill_chunk(
             &bind_data.columns,
-            &projection,
+            &global.projection,
             l0_tombstones,
             output,
             CHUNK_ROWS,
         )?;
         if rows == 0 {
-            for out_index in 0..projection.len() {
-                set_column_size(output, out_index, 0)?;
-            }
+            global.projection.clear_output(output)?;
         }
         global
             .rows_done
@@ -482,4 +546,39 @@ pub(super) fn register(extension: &Extension) -> Result<()> {
     .with_claim_batch()
     .with_progress()
     .register(extension)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_maps_output_slots_to_declared_columns() {
+        let projection = Projection::new(vec![3, 0], 4).unwrap();
+
+        assert!(projection.is_projected(0));
+        assert!(!projection.is_projected(1));
+        assert!(!projection.is_projected(2));
+        assert!(projection.is_projected(3));
+
+        let mapped: Vec<ProjectedColumn> = projection.columns().collect();
+        assert_eq!(
+            mapped,
+            vec![
+                ProjectedColumn {
+                    output_index: 0,
+                    declared_index: 3,
+                },
+                ProjectedColumn {
+                    output_index: 1,
+                    declared_index: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn projection_rejects_out_of_bounds_declared_column() {
+        assert!(Projection::new(vec![0, 4], 4).is_err());
+    }
 }
