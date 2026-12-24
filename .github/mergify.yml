@@ -1,0 +1,15 @@
+pull_request_rules:
+  - name: Auto squash merge when CI and review approval pass
+    conditions:
+      - base=main
+      - -draft
+      - -conflict
+      - -label~=^do-not-merge
+      - check-success=Rust core unit tests
+      - check-success=Build extension binaries / linux_amd64
+      - check-success=Build extension binaries / wasm_eh
+      - "#approved-reviews-by>=1"
+      - "#changes-requested-reviews-by=0"
+    actions:
+      merge:
+        method: squash
