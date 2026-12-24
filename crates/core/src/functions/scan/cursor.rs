@@ -15,7 +15,7 @@ use crate::format::tombstone::Tombstones;
 
 use super::decode::{ColumnBatch, FlatBatch, ListBatch, SparseBatch, bytes_slice};
 use super::sink::{RowSelection, write_all_null, write_column_batch};
-use super::{ColumnSource, OutputColumn, load_tombstones};
+use super::{ColumnSource, OutputColumn, ProjectedColumn, Projection, load_tombstones};
 
 /// Per-segment execution state: one cursor per declared column (`AllNull` for
 /// fields without files or unprojected columns), plus pk/timestamp cursors when
@@ -45,7 +45,7 @@ impl SegmentCursor {
         declared_columns: &[OutputColumn],
         pk_field_id: Option<i64>,
         segment: &DataSegment,
-        projected: &[usize],
+        projection: &Projection,
         apply_deletes: bool,
         l0_tombstones: Option<&Tombstones>,
     ) -> Result<Self> {
@@ -63,8 +63,8 @@ impl SegmentCursor {
         let mut columns: Vec<ColumnCursor> = Vec::with_capacity(declared_columns.len() + 2);
         let mut filter: Option<(usize, usize)> = None;
 
-        for (bind_index, column) in declared_columns.iter().enumerate() {
-            if !projected.contains(&bind_index) {
+        for (declared_index, column) in declared_columns.iter().enumerate() {
+            if !projection.is_projected(declared_index) {
                 columns.push(ColumnCursor::AllNull);
                 continue;
             }
@@ -143,15 +143,24 @@ impl SegmentCursor {
     pub(super) fn fill_chunk(
         &mut self,
         declared_columns: &[OutputColumn],
-        projection: &[usize],
+        projection: &Projection,
         l0_tombstones: Option<&Tombstones>,
         output: &mut DataChunk<'_>,
         max_rows: usize,
     ) -> Result<usize> {
         if self.null_only_remaining > 0 {
             let out_rows = self.null_only_remaining.min(max_rows);
-            for (out_index, &bind_index) in projection.iter().enumerate() {
-                write_all_null(output, out_index, &declared_columns[bind_index].target, out_rows)?;
+            for ProjectedColumn {
+                output_index,
+                declared_index,
+            } in projection.columns()
+            {
+                write_all_null(
+                    output,
+                    output_index,
+                    &declared_columns[declared_index].target,
+                    out_rows,
+                )?;
             }
             self.null_only_remaining -= out_rows;
             return Ok(out_rows);
@@ -226,11 +235,15 @@ impl SegmentCursor {
             };
             let out_rows = selection.len();
 
-            for (out_index, &bind_index) in projection.iter().enumerate() {
-                let target = &declared_columns[bind_index].target;
-                match &self.columns[bind_index] {
+            for ProjectedColumn {
+                output_index,
+                declared_index,
+            } in projection.columns()
+            {
+                let target = &declared_columns[declared_index].target;
+                match &self.columns[declared_index] {
                     ColumnCursor::AllNull => {
-                        write_all_null(output, out_index, target, out_rows)?;
+                        write_all_null(output, output_index, target, out_rows)?;
                     }
                     ColumnCursor::Field(field) => {
                         let Some(batch) = field.batch.as_ref() else {
@@ -241,7 +254,7 @@ impl SegmentCursor {
                         };
                         write_column_batch(
                             output,
-                            out_index,
+                            output_index,
                             target,
                             &field.field_name,
                             batch,
