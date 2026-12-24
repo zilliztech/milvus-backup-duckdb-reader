@@ -20,7 +20,7 @@ use duckdb_neo::{Error, Result, file::FileSystem};
 
 use crate::format::binlog::{self, BinlogKind};
 use crate::format::parquet::{self, ColumnChunkMeta, SchemaLeaf};
-use crate::io::{FileView, open_first_candidate};
+use crate::io::FileView;
 
 use super::meta::SegmentFile;
 
@@ -45,7 +45,7 @@ impl ResolvedSegment {
     pub(crate) fn open(fs: &FileSystem<'_>, dir: &str, files: &[SegmentFile]) -> Result<Self> {
         let mut resolved = ResolvedSegment::default();
         for file in files {
-            let (path, handle) = open_first_candidate(fs, dir, &file.candidates)?;
+            let (path, handle) = file.candidates.open(fs, dir)?;
             let view = FileView::from_file(handle)?;
             resolved.add_view(view, file.declared, &path)?;
         }

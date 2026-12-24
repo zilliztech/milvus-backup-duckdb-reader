@@ -13,7 +13,45 @@
 //! callers get an ordered candidate list and try each on open (a miss is one
 //! cheap 404).
 
-use duckdb_neo::{Error, Result};
+use duckdb_neo::{
+    Error, Result,
+    file::{File, FileSystem},
+};
+
+use crate::io::open_first_candidate;
+
+/// Ordered backup-relative candidate paths for one logical binlog file.
+///
+/// Snapshot backups carry a single exact path ([`Self::exact`]). Binlog
+/// backups reconstruct 1–4 fallback candidates from the source cluster's
+/// `log_path` ([`backup_log_paths`]) because the `{group}` and `{part}`
+/// directories vary across `milvus-backup` writer generations. Callers probe
+/// candidates in order via [`Self::open`] and stop at the first hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CandidatePaths(Vec<String>);
+
+impl CandidatePaths {
+    /// Wrap a single known backup-relative path (e.g. from a Snapshot manifest).
+    pub(crate) fn exact(path: String) -> Self {
+        Self(vec![path])
+    }
+
+    /// Primary (highest-priority) candidate path, used as a deduplication key.
+    pub(crate) fn primary(&self) -> Option<&str> {
+        self.0.first().map(String::as_str)
+    }
+
+    /// Ordered slice of candidate backup-relative paths.
+    #[cfg(test)]
+    pub(crate) fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Probe candidate paths in order and return the first file that opens.
+    pub(crate) fn open(&self, fs: &FileSystem<'_>, dir: &str) -> Result<(String, File)> {
+        open_first_candidate(fs, dir, &self.0)
+    }
+}
 
 const INSERT_MARKER: &str = "insert_log/";
 const DELTA_MARKER: &str = "delta_log/";
@@ -27,7 +65,7 @@ pub(crate) fn backup_log_paths(
     log_path: &str,
     group_id: Option<i64>,
     partition_id: Option<i64>,
-) -> Result<Vec<String>> {
+) -> Result<CandidatePaths> {
     let (marker, parts) = split_source_path(log_path)?;
     let is_insert = marker == INSERT_MARKER;
     // insert: {coll} {part} {seg} {field} {log}; delta: {coll} {part} {seg} {log}.
@@ -94,7 +132,7 @@ pub(crate) fn backup_log_paths(
         push(true, partition);
         push(false, partition);
     }
-    Ok(candidates)
+    Ok(CandidatePaths(candidates))
 }
 
 /// Split a source key at the last `insert_log/` or `delta_log/` marker,
@@ -130,8 +168,8 @@ mod tests {
         let candidates =
             backup_log_paths("files/insert_log/45/46/47/100/48", Some(47), Some(46)).unwrap();
         assert_eq!(
-            candidates,
-            vec![
+            candidates.as_slice(),
+            &[
                 "binlogs/insert_log/45/46/47/47/100/48".to_string(),
                 "binlogs/insert_log/45/46/47/100/48".to_string(),
             ]
@@ -141,7 +179,7 @@ mod tests {
     #[test]
     fn insert_log_without_group_id_defaults_to_the_segment_dir() {
         let candidates = backup_log_paths("files/insert_log/45/46/47/100/48", None, Some(46)).unwrap();
-        assert_eq!(candidates[0], "binlogs/insert_log/45/46/47/47/100/48");
+        assert_eq!(candidates.primary(), Some("binlogs/insert_log/45/46/47/47/100/48"));
     }
 
     #[test]
@@ -149,8 +187,8 @@ mod tests {
         let candidates =
             backup_log_paths("files/delta_log/45/46/47/48", Some(47), Some(46)).unwrap();
         assert_eq!(
-            candidates,
-            vec![
+            candidates.as_slice(),
+            &[
                 "binlogs/delta_log/45/46/47/47/48".to_string(),
                 "binlogs/delta_log/45/46/47/48".to_string(),
             ]
@@ -163,8 +201,8 @@ mod tests {
         // under the meta partition (-1) without a group level.
         let candidates = backup_log_paths("files/delta_log/45/46/47/48", Some(0), Some(-1)).unwrap();
         assert_eq!(
-            candidates,
-            vec![
+            candidates.as_slice(),
+            &[
                 "binlogs/delta_log/45/46/47/48".to_string(),
                 "binlogs/delta_log/45/-1/47/48".to_string(),
             ]
@@ -175,7 +213,11 @@ mod tests {
     fn root_path_prefix_is_stripped_at_the_last_marker() {
         let candidates =
             backup_log_paths("files/insert_log/1/2/3/100/4", Some(3), Some(2)).unwrap();
-        assert!(candidates[0].starts_with("binlogs/insert_log/1/"));
+        assert!(
+            candidates
+                .primary()
+                .is_some_and(|path| path.starts_with("binlogs/insert_log/1/"))
+        );
     }
 
     #[test]
