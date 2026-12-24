@@ -17,6 +17,7 @@ use duckdb_neo::{Error, Result, file::FileSystem};
 
 use crate::io::{parse_json, read_optional, read_required};
 
+pub(crate) use super::paths::CandidatePaths;
 use super::paths::backup_log_paths;
 use super::snapshot::{self, SnapshotBackupInfo};
 
@@ -638,11 +639,11 @@ pub(crate) struct DataSegment {
     pub(crate) files: Vec<SegmentFile>,
     /// Backup-relative candidate path lists for deltalogs belonging strictly
     /// to this segment (loaded lazily when a worker claims this segment).
-    pub(crate) deltalogs: Vec<Vec<String>>,
+    pub(crate) deltalogs: Vec<CandidatePaths>,
 }
 
 pub(crate) struct SegmentFile {
-    pub(crate) candidates: Vec<String>,
+    pub(crate) candidates: CandidatePaths,
     /// `fieldID` the meta attributes this file to, when present.
     pub(crate) declared: Option<i64>,
 }
@@ -653,7 +654,7 @@ pub(crate) struct CollectionData {
     pub(crate) segments: Vec<DataSegment>,
     /// Collection-wide L0 (and insert-less segment) deltalogs that apply to
     /// every data segment in the collection.
-    pub(crate) l0_deltalogs: Vec<Vec<String>>,
+    pub(crate) l0_deltalogs: Vec<CandidatePaths>,
     pub(crate) estimated_rows: u64,
 }
 
@@ -680,21 +681,21 @@ impl CollectionData {
                             .files
                             .into_iter()
                             .map(|file| SegmentFile {
-                                candidates: vec![file.path],
+                                candidates: CandidatePaths::exact(file.path),
                                 declared: file.declared_field_id,
                             })
                             .collect(),
                         deltalogs: seg
                             .deltalogs
                             .into_iter()
-                            .map(|path| vec![path])
+                            .map(CandidatePaths::exact)
                             .collect(),
                     })
                     .collect();
                 let l0_deltalogs = snapshot
                     .l0_deltalogs
                     .into_iter()
-                    .map(|path| vec![path])
+                    .map(CandidatePaths::exact)
                     .collect();
                 Ok(CollectionData {
                     segments,
@@ -708,7 +709,7 @@ impl CollectionData {
             } => {
                 let levels = LevelAttribution::load(fs, dir)?;
                 let mut segments = Vec::new();
-                let mut l0_deltalogs: Vec<Vec<String>> = Vec::new();
+                let mut l0_deltalogs: Vec<CandidatePaths> = Vec::new();
                 let mut estimated_rows = 0u64;
                 for segment in levels.owned_segments(*collection_id) {
                     if segment.is_l0.unwrap_or(false) || !segment.has_insert_logs() {
@@ -750,13 +751,13 @@ impl CollectionData {
     }
 }
 
-fn collect_delta_candidates(segment: &SegmentMeta, out: &mut Vec<Vec<String>>) {
+fn collect_delta_candidates(segment: &SegmentMeta, out: &mut Vec<CandidatePaths>) {
     for field_log in &segment.deltalogs {
         for binlog_entry in &field_log.binlogs {
             let Some(log_path) = &binlog_entry.log_path else { continue };
             if let Ok(candidates) =
                 backup_log_paths(log_path, segment.group_id, segment.partition_id)
-                && !out.iter().any(|existing| existing.first() == candidates.first())
+                && !out.iter().any(|existing| existing.primary() == candidates.primary())
             {
                 out.push(candidates);
             }

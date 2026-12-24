@@ -42,11 +42,12 @@ use duckdb_neo::{
 };
 
 use crate::backup::meta::{
-    CollectionData, DataSegment, DataSource, read_backup_meta, read_collections, resolve_collection,
+    CandidatePaths, CollectionData, DataSegment, DataSource, read_backup_meta, read_collections,
+    resolve_collection,
 };
 use crate::backup::schema::{self, MilvusField, TargetKind};
 use crate::format::tombstone::Tombstones;
-use crate::io::{FileView, open_first_candidate};
+use crate::io::FileView;
 
 use super::output::{backup_dir, constant_string, normalize_root, optional_bool, set_column_size};
 
@@ -384,11 +385,11 @@ impl TableClaimBatchCallbacks for ScanFunction {
 fn load_tombstones(
     fs: &FileSystem<'_>,
     dir: &str,
-    deltalogs: &[Vec<String>],
+    deltalogs: &[CandidatePaths],
 ) -> Result<Tombstones> {
     let mut tombstones = Tombstones::default();
     for candidates in deltalogs {
-        let (path, file) = open_first_candidate(fs, dir, candidates)?;
+        let (path, file) = candidates.open(fs, dir)?;
         let view = FileView::from_file(file)?;
         let entries = Tombstones::read_file(&view).map_err(|error| {
             Error::invalid_input(format!("failed to read delta log {path}: {error}"))
