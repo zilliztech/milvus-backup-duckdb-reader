@@ -167,18 +167,21 @@ pub(crate) struct SnapshotFile {
 /// One data segment discovered inside a snapshot bundle.
 pub(crate) struct SnapshotSegment {
     pub(crate) segment_id: i64,
+    pub(crate) partition_id: Option<i64>,
     pub(crate) files: Vec<SnapshotFile>,
     /// Segment-local deltalog paths (relative to the backup directory).
     pub(crate) deltalogs: Vec<String>,
 }
 
-/// The data segments and collection-wide L0 delta log paths derived from a
-/// snapshot bundle.
+/// The data segments and L0 delta log paths derived from a snapshot bundle.
 pub(crate) struct SnapshotData {
     pub(crate) segments: Vec<SnapshotSegment>,
-    /// Collection-wide L0 (and insert-less segment) deltalog paths applied to
-    /// all segments.
+    /// Collection-wide L0 (and insert-less segment) deltalog paths
+    /// (`partition_id <= 0` or absent) applied to all segments.
     pub(crate) l0_deltalogs: Vec<String>,
+    /// Partition-scoped L0 (and insert-less segment) deltalog paths keyed by
+    /// `partition_id > 0`, applied only to segments in that partition.
+    pub(crate) partition_l0_deltalogs: HashMap<i64, Vec<String>>,
     pub(crate) estimated_rows: u64,
 }
 
@@ -258,6 +261,7 @@ pub(crate) fn collect_data(
 
     let mut segments = Vec::new();
     let mut l0_deltalogs: Vec<String> = Vec::new();
+    let mut partition_l0_deltalogs: HashMap<i64, Vec<String>> = HashMap::new();
     let mut estimated_rows = 0u64;
 
     for manifest_path in &bundle.metadata.manifest_list {
@@ -282,16 +286,18 @@ pub(crate) fn collect_data(
 
         // Storage v3 drops insert binlogs from the manifest record; its data
         // lives behind the milvus-storage reference instead. L0 segments and
-        // v1/v2 segments without insert logs are collection-wide tombstone
-        // sources.
+        // v1/v2 segments without insert logs are tombstone sources scoped to
+        // either the whole collection (partition_id <= 0 or absent) or a single
+        // partition (partition_id > 0).
         let is_v3 = segment.storage_version >= STORAGE_V3;
         let is_l0 = segment.segment_level == SEGMENT_LEVEL_L0;
         if is_l0 || (!is_v3 && segment.binlogs.is_empty()) {
-            for resolved in seg_deltas {
-                if !l0_deltalogs.iter().any(|existing| existing == &resolved) {
-                    l0_deltalogs.push(resolved);
-                }
-            }
+            record_l0_deltalogs(
+                segment.partition_id,
+                seg_deltas,
+                &mut l0_deltalogs,
+                &mut partition_l0_deltalogs,
+            );
             continue;
         }
 
@@ -323,6 +329,7 @@ pub(crate) fn collect_data(
         estimated_rows += segment.num_of_rows.max(0) as u64;
         segments.push(SnapshotSegment {
             segment_id: segment.segment_id,
+            partition_id: segment.partition_id,
             files,
             deltalogs: seg_deltas,
         });
@@ -332,8 +339,29 @@ pub(crate) fn collect_data(
     Ok(SnapshotData {
         segments,
         l0_deltalogs,
+        partition_l0_deltalogs,
         estimated_rows,
     })
+}
+
+fn record_l0_deltalogs(
+    partition_id: Option<i64>,
+    seg_deltas: Vec<String>,
+    collection_l0: &mut Vec<String>,
+    partition_l0: &mut HashMap<i64, Vec<String>>,
+) {
+    if seg_deltas.is_empty() {
+        return;
+    }
+    let target = match partition_id {
+        Some(pid) if pid > 0 => partition_l0.entry(pid).or_default(),
+        _ => collection_l0,
+    };
+    for resolved in seg_deltas {
+        if !target.iter().any(|existing| existing == &resolved) {
+            target.push(resolved);
+        }
+    }
 }
 
 /// Read one segment manifest: OCF (snapshot format >= 6, schema embedded) or
@@ -527,8 +555,7 @@ struct ManifestFieldBinlog {
 /// The fields of the per-segment avro manifest record that the scan needs.
 struct SegmentManifest {
     segment_id: i64,
-    #[allow(dead_code)]
-    partition_id: i64,
+    partition_id: Option<i64>,
     segment_level: i64,
     num_of_rows: i64,
     storage_version: i64,
@@ -543,7 +570,7 @@ impl SegmentManifest {
         };
         Ok(SegmentManifest {
             segment_id: long("segment_id", -1)?,
-            partition_id: long("partition_id", -1)?,
+            partition_id: record.field("partition_id").and_then(AvroValue::as_long),
             segment_level: long("segment_level", 0)?,
             num_of_rows: long("num_of_rows", 0)?,
             storage_version: long("storage_version", 0)?,
@@ -723,5 +750,72 @@ mod tests {
             .and_then(AvroValue::as_str)
             .unwrap()
             .contains("delta_log"));
+    }
+
+    #[test]
+    fn record_l0_deltalogs_splits_collection_and_partition_scopes() {
+        let mut collection_l0 = Vec::new();
+        let mut partition_l0 = HashMap::new();
+
+        // partition_id <= 0 or absent -> collection-wide
+        record_l0_deltalogs(
+            Some(-1),
+            vec!["bundle/exports/u/files/delta_log/1/-1/900/1".into()],
+            &mut collection_l0,
+            &mut partition_l0,
+        );
+        record_l0_deltalogs(
+            Some(0),
+            vec!["bundle/exports/u/files/delta_log/1/0/901/2".into()],
+            &mut collection_l0,
+            &mut partition_l0,
+        );
+        record_l0_deltalogs(
+            None,
+            vec!["bundle/exports/u/files/delta_log/1/-1/902/3".into()],
+            &mut collection_l0,
+            &mut partition_l0,
+        );
+        // partition_id > 0 -> partition-scoped (deduplicated)
+        record_l0_deltalogs(
+            Some(10),
+            vec!["bundle/exports/u/files/delta_log/1/10/903/4".into()],
+            &mut collection_l0,
+            &mut partition_l0,
+        );
+        record_l0_deltalogs(
+            Some(10),
+            vec!["bundle/exports/u/files/delta_log/1/10/903/4".into()],
+            &mut collection_l0,
+            &mut partition_l0,
+        );
+        // empty deltalogs do not create an empty partition entry
+        record_l0_deltalogs(Some(20), vec![], &mut collection_l0, &mut partition_l0);
+
+        assert_eq!(collection_l0.len(), 3);
+        assert_eq!(partition_l0.len(), 1);
+        assert_eq!(
+            partition_l0[&10],
+            vec!["bundle/exports/u/files/delta_log/1/10/903/4".to_string()]
+        );
+        assert!(!partition_l0.contains_key(&20));
+    }
+
+    #[test]
+    fn segment_manifest_preserves_partition_id() {
+        let record = AvroValue::Map(vec![
+            ("segment_id".into(), AvroValue::Long(42)),
+            ("partition_id".into(), AvroValue::Long(10)),
+            ("segment_level".into(), AvroValue::Long(1)),
+            ("num_of_rows".into(), AvroValue::Long(0)),
+            ("storage_version".into(), AvroValue::Long(2)),
+        ]);
+        let extracted = SegmentManifest::extract(&record, "manifest.avro").unwrap();
+        assert_eq!(extracted.segment_id, 42);
+        assert_eq!(extracted.partition_id, Some(10));
+
+        let without_partition = AvroValue::Map(vec![("segment_id".into(), AvroValue::Long(43))]);
+        let extracted = SegmentManifest::extract(&without_partition, "manifest.avro").unwrap();
+        assert_eq!(extracted.partition_id, None);
     }
 }

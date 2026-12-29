@@ -1,0 +1,1 @@
+{"infos":[{"collection_id":3,"db_name":"default","collection_name":"items","shards_num":1,"schema":{"fields":[{"fieldID":100,"name":"id","data_type":5,"is_primary_key":true},{"fieldID":101,"name":"val","data_type":21}]},"snapshot_backup":{"metadata_path":"bundle/exports/00000000-0000-0000-0000-000000000001/snapshots/3/metadata/1.json"}}]}

@@ -147,3 +147,25 @@ SELECT * FROM milvus_backup_scan('test/fixtures/does-not-exist', 'items');
 statement error
 SELECT * FROM milvus_backup_scan('test/fixtures/scan/scan_v1', NULL);
 ----
+
+# -- partition-scoped L0 tombstones (binlog format) ---------------------------
+# Two partitions (p1, p2) share id = 1. A partition-level L0 segment for p1
+# deletes id = 1 (ts = 20) and id = 3 (ts = 25); a collection-level L0 segment
+# (partition_id = -1) deletes id = 2 (ts = 30); a segment-local deltalog on p2
+# deletes id = 5 (ts = 15).
+
+query I
+SELECT count(*) FROM milvus_backup_scan('test/fixtures/scan', 'partition_l0_binlog', 'items', apply_deletes = false);
+----
+8
+
+# id = 1 in p2 must survive p1's partition-scoped L0; id = 1 in both p1
+# segments is deleted, id = 2 is deleted in both partitions by collection L0,
+# id = 3 survives because insert_ts (25) == delete_ts (25), and id = 5 is
+# deleted by its segment-local deltalog.
+query IT
+SELECT id, val FROM milvus_backup_scan('test/fixtures/scan', 'partition_l0_binlog', 'items') ORDER BY id, val;
+----
+1	p2_v1
+3	p1_seg1_v3
+4	p1_seg2_v4

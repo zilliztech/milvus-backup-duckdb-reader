@@ -22,6 +22,7 @@ mod cursor;
 mod decode;
 mod sink;
 
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -175,15 +176,27 @@ struct GlobalState {
     /// Column projection pushed down by DuckDB, resolved once for all workers.
     projection: Projection,
     /// Data segments sorted by segment id for deterministic claiming; L0
-    /// segments are collection-wide tombstone sources.
+    /// segments are tombstone sources (collection-wide or partition-scoped).
     segments: Vec<DataSegment>,
     next_segment: AtomicUsize,
     rows_done: AtomicU64,
     estimated_rows: u64,
     /// Collection-wide L0 (and insert-less segment) tombstones shared across
-    /// all workers (empty when no L0 deletes apply); segment-local deltalogs
-    /// are loaded lazily per segment in `LocalState`.
+    /// all workers (empty when no collection-level L0 deletes apply);
+    /// segment-local deltalogs are loaded lazily per segment in `LocalState`.
     l0_tombstones: Tombstones,
+    /// Partition-scoped L0 (and insert-less segment) tombstones keyed by
+    /// `partition_id > 0`, shared across all workers so multiple segments in
+    /// the same partition reuse one map without re-reading.
+    partition_l0_tombstones: HashMap<i64, Tombstones>,
+}
+
+impl GlobalState {
+    fn partition_l0(&self, segment: &DataSegment) -> Option<&Tombstones> {
+        segment
+            .partition_id
+            .and_then(|pid| self.partition_l0_tombstones.get(&pid))
+    }
 }
 
 struct LocalState {
@@ -298,10 +311,26 @@ impl TableFunctionCallbacks for ScanFunction {
             )));
         }
 
-        let l0_tombstones = if bind_data.apply_deletes {
-            load_tombstones(&fs, &bind_data.dir, &data.l0_deltalogs)?
+        let (l0_tombstones, partition_l0_tombstones) = if bind_data.apply_deletes {
+            let l0 = load_tombstones(&fs, &bind_data.dir, &data.l0_deltalogs)?;
+            let active_partitions: HashSet<i64> = data
+                .segments
+                .iter()
+                .filter_map(|segment| segment.partition_id)
+                .collect();
+            let mut by_partition = HashMap::new();
+            for (partition_id, deltalogs) in &data.partition_l0_deltalogs {
+                if !active_partitions.contains(partition_id) {
+                    continue;
+                }
+                let tombstones = load_tombstones(&fs, &bind_data.dir, deltalogs)?;
+                if !tombstones.is_empty() {
+                    by_partition.insert(*partition_id, tombstones);
+                }
+            }
+            (l0, by_partition)
         } else {
-            Tombstones::default()
+            (Tombstones::default(), HashMap::new())
         };
 
         Ok(Some(GlobalState {
@@ -311,6 +340,7 @@ impl TableFunctionCallbacks for ScanFunction {
             rows_done: AtomicU64::new(0),
             estimated_rows: data.estimated_rows,
             l0_tombstones,
+            partition_l0_tombstones,
         }))
     }
 
@@ -377,6 +407,9 @@ impl TableFunctionCallbacks for ScanFunction {
             return Ok(());
         };
 
+        let segment = &global.segments[segment_index];
+        let partition_l0 = global.partition_l0(segment);
+
         let cursor = match &mut local.cursor {
             Some(cursor) => cursor,
             cursor @ None => {
@@ -386,10 +419,11 @@ impl TableFunctionCallbacks for ScanFunction {
                     &bind_data.dir,
                     &bind_data.columns,
                     bind_data.pk_field_id,
-                    &global.segments[segment_index],
+                    segment,
                     &global.projection,
                     bind_data.apply_deletes,
                     &global.l0_tombstones,
+                    partition_l0,
                 )?)
             }
         };
@@ -398,6 +432,7 @@ impl TableFunctionCallbacks for ScanFunction {
             &bind_data.columns,
             &global.projection,
             &global.l0_tombstones,
+            partition_l0,
             output,
             CHUNK_ROWS,
         )?;

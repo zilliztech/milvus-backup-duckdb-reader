@@ -76,3 +76,21 @@ SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM milvus_backup_scan(
 id	BIGINT
 name	VARCHAR
 vec	FLOAT[8]
+
+# -- partition-scoped L0 tombstones (snapshot format) -------------------------
+# Same cross-partition PK scenario as partition_l0_binlog, stored as OCF v6
+# snapshot segment manifests: p1's L0 (partition_id = 10) must not delete
+# id = 1 in p2 (partition_id = 20), while collection L0 (partition_id = -1)
+# deletes id = 2 across both partitions and segment-local delta deletes id = 5.
+
+query I
+SELECT count(*) FROM milvus_backup_scan('test/fixtures/scan', 'partition_l0_snapshot', 'items', apply_deletes = false)
+----
+8
+
+query IT
+SELECT id, val FROM milvus_backup_scan('test/fixtures/scan', 'partition_l0_snapshot', 'items') ORDER BY id, val
+----
+1	p2_v1
+3	p1_seg1_v3
+4	p1_seg2_v4

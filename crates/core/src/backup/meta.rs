@@ -627,10 +627,11 @@ impl DataSource {
 }
 
 /// One data segment's insert files and segment-local deltalogs, ready for
-/// parallel claiming by the scan operator. L0 segments are collection-wide
-/// tombstone sources, not data segments.
+/// parallel claiming by the scan operator. L0 segments are tombstone sources
+/// (collection-wide or partition-scoped), not data segments.
 pub(crate) struct DataSegment {
     pub(crate) segment_id: i64,
+    pub(crate) partition_id: Option<i64>,
     /// Every insert-log file of the segment, in meta order. Milvus 2.6+
     /// writes column-group ids (or nothing) into the meta's `fieldID`, so the
     /// true field mapping is discovered by opening each file when building the
@@ -648,19 +649,28 @@ pub(crate) struct SegmentFile {
     pub(crate) declared: Option<i64>,
 }
 
-/// Discovered data segments, collection-wide L0 deltalog candidate lists,
-/// and row-count upper bound for one collection across either backup format.
+/// Discovered data segments, L0 deltalog candidate lists (collection-wide and
+/// per-partition), and row-count upper bound for one collection across either
+/// backup format.
 pub(crate) struct CollectionData {
     pub(crate) segments: Vec<DataSegment>,
-    /// Collection-wide L0 (and insert-less segment) deltalogs that apply to
-    /// every data segment in the collection.
+    /// Collection-wide L0 (and insert-less segment) deltalogs
+    /// (`partition_id <= 0` or absent) that apply to every data segment in the
+    /// collection.
     pub(crate) l0_deltalogs: Vec<CandidatePaths>,
+    /// Partition-scoped L0 (and insert-less segment) deltalogs keyed by
+    /// `partition_id > 0`, applied only to segments in that partition.
+    pub(crate) partition_l0_deltalogs: HashMap<i64, Vec<CandidatePaths>>,
     pub(crate) estimated_rows: u64,
 }
 
 impl CollectionData {
     pub(crate) fn has_deletes(&self) -> bool {
         !self.l0_deltalogs.is_empty()
+            || self
+                .partition_l0_deltalogs
+                .values()
+                .any(|logs| !logs.is_empty())
             || self
                 .segments
                 .iter()
@@ -677,6 +687,7 @@ impl CollectionData {
                     .into_iter()
                     .map(|seg| DataSegment {
                         segment_id: seg.segment_id,
+                        partition_id: seg.partition_id,
                         files: seg
                             .files
                             .into_iter()
@@ -697,9 +708,20 @@ impl CollectionData {
                     .into_iter()
                     .map(CandidatePaths::exact)
                     .collect();
+                let partition_l0_deltalogs = snapshot
+                    .partition_l0_deltalogs
+                    .into_iter()
+                    .map(|(partition_id, paths)| {
+                        (
+                            partition_id,
+                            paths.into_iter().map(CandidatePaths::exact).collect(),
+                        )
+                    })
+                    .collect();
                 Ok(CollectionData {
                     segments,
                     l0_deltalogs,
+                    partition_l0_deltalogs,
                     estimated_rows: snapshot.estimated_rows,
                 })
             }
@@ -708,46 +730,76 @@ impl CollectionData {
                 l0_segments,
             } => {
                 let levels = LevelAttribution::load(fs, dir)?;
-                let mut segments = Vec::new();
-                let mut l0_deltalogs: Vec<CandidatePaths> = Vec::new();
-                let mut estimated_rows = 0u64;
-                for segment in levels.owned_segments(*collection_id) {
-                    if segment.is_l0.unwrap_or(false) || !segment.has_insert_logs() {
-                        collect_delta_candidates(segment, &mut l0_deltalogs);
-                        continue;
-                    }
-                    let mut files: Vec<SegmentFile> = Vec::new();
-                    for field_log in &segment.binlogs {
-                        for binlog_entry in &field_log.binlogs {
-                            let Some(log_path) = &binlog_entry.log_path else { continue };
-                            let candidates =
-                                backup_log_paths(log_path, segment.group_id, segment.partition_id)?;
-                            files.push(SegmentFile {
-                                candidates,
-                                declared: field_log.field_id,
-                            });
-                        }
-                    }
-                    let mut seg_deltas = Vec::new();
-                    collect_delta_candidates(segment, &mut seg_deltas);
-                    estimated_rows += segment.num_of_rows.unwrap_or(0).max(0) as u64;
-                    segments.push(DataSegment {
-                        segment_id: segment.segment_id.unwrap_or(-1),
-                        files,
-                        deltalogs: seg_deltas,
-                    });
-                }
-                for l0 in l0_segments {
-                    collect_delta_candidates(l0, &mut l0_deltalogs);
-                }
-                segments.sort_by_key(|segment| segment.segment_id);
-                Ok(CollectionData {
-                    segments,
-                    l0_deltalogs,
-                    estimated_rows,
-                })
+                build_binlog_collection_data(levels.owned_segments(*collection_id), l0_segments)
             }
         }
+    }
+}
+
+fn build_binlog_collection_data<'a>(
+    owned_segments: impl IntoIterator<Item = &'a SegmentMeta>,
+    l0_segments: &[SegmentMeta],
+) -> Result<CollectionData> {
+    let mut segments = Vec::new();
+    let mut l0_deltalogs: Vec<CandidatePaths> = Vec::new();
+    let mut partition_l0_deltalogs: HashMap<i64, Vec<CandidatePaths>> = HashMap::new();
+    let mut estimated_rows = 0u64;
+    for segment in owned_segments {
+        if segment.is_l0.unwrap_or(false) || !segment.has_insert_logs() {
+            collect_scoped_l0_deltas(segment, &mut l0_deltalogs, &mut partition_l0_deltalogs);
+            continue;
+        }
+        let mut files: Vec<SegmentFile> = Vec::new();
+        for field_log in &segment.binlogs {
+            for binlog_entry in &field_log.binlogs {
+                let Some(log_path) = &binlog_entry.log_path else { continue };
+                let candidates =
+                    backup_log_paths(log_path, segment.group_id, segment.partition_id)?;
+                files.push(SegmentFile {
+                    candidates,
+                    declared: field_log.field_id,
+                });
+            }
+        }
+        let mut seg_deltas = Vec::new();
+        collect_delta_candidates(segment, &mut seg_deltas);
+        estimated_rows += segment.num_of_rows.unwrap_or(0).max(0) as u64;
+        segments.push(DataSegment {
+            segment_id: segment.segment_id.unwrap_or(-1),
+            partition_id: segment.partition_id,
+            files,
+            deltalogs: seg_deltas,
+        });
+    }
+    for l0 in l0_segments {
+        collect_scoped_l0_deltas(l0, &mut l0_deltalogs, &mut partition_l0_deltalogs);
+    }
+    segments.sort_by_key(|segment| segment.segment_id);
+    Ok(CollectionData {
+        segments,
+        l0_deltalogs,
+        partition_l0_deltalogs,
+        estimated_rows,
+    })
+}
+
+fn collect_scoped_l0_deltas(
+    segment: &SegmentMeta,
+    collection_l0: &mut Vec<CandidatePaths>,
+    partition_l0: &mut HashMap<i64, Vec<CandidatePaths>>,
+) {
+    if !segment.has_deltalogs() {
+        return;
+    }
+    match segment.partition_id {
+        Some(partition_id) if partition_id > 0 => {
+            let entry = partition_l0.entry(partition_id).or_default();
+            collect_delta_candidates(segment, entry);
+            if entry.is_empty() {
+                partition_l0.remove(&partition_id);
+            }
+        }
+        _ => collect_delta_candidates(segment, collection_l0),
     }
 }
 
@@ -762,5 +814,164 @@ fn collect_delta_candidates(segment: &SegmentMeta, out: &mut Vec<CandidatePaths>
                 out.push(candidates);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delta_logs(paths: &[&str]) -> Vec<FieldBinlog> {
+        vec![FieldBinlog {
+            field_id: Some(100),
+            binlogs: paths
+                .iter()
+                .map(|path| BinlogRef {
+                    log_path: Some((*path).to_string()),
+                })
+                .collect(),
+        }]
+    }
+
+    fn insert_logs(paths: &[&str]) -> Vec<FieldBinlog> {
+        vec![FieldBinlog {
+            field_id: Some(100),
+            binlogs: paths
+                .iter()
+                .map(|path| BinlogRef {
+                    log_path: Some((*path).to_string()),
+                })
+                .collect(),
+        }]
+    }
+
+    fn segment(
+        segment_id: i64,
+        partition_id: Option<i64>,
+        is_l0: Option<bool>,
+        binlogs: Vec<FieldBinlog>,
+        deltalogs: Vec<FieldBinlog>,
+    ) -> SegmentMeta {
+        SegmentMeta {
+            segment_id: Some(segment_id),
+            collection_id: Some(1),
+            partition_id,
+            num_of_rows: Some(10),
+            binlogs,
+            deltalogs,
+            is_l0,
+            group_id: Some(segment_id),
+        }
+    }
+
+    #[test]
+    fn binlog_l0_deltalogs_are_split_by_partition_scope() {
+        let owned = [
+            // Data segments in partitions 10 and 20.
+            segment(
+                101,
+                Some(10),
+                Some(false),
+                insert_logs(&["files/insert_log/1/10/101/100/1"]),
+                vec![],
+            ),
+            segment(
+                102,
+                Some(20),
+                Some(false),
+                insert_logs(&["files/insert_log/1/20/102/100/2"]),
+                vec![],
+            ),
+            // Partition-scoped L0 in segment_meta.json (partition_id = 10).
+            segment(
+                901,
+                Some(10),
+                Some(true),
+                vec![],
+                delta_logs(&["files/delta_log/1/10/901/1"]),
+            ),
+            // Insert-less segment in partition 20 also scopes to partition 20.
+            segment(
+                902,
+                Some(20),
+                None,
+                vec![],
+                delta_logs(&["files/delta_log/1/20/902/2"]),
+            ),
+            // Collection-wide L0 in segment_meta.json (partition_id = -1) and absent partition_id.
+            segment(
+                903,
+                Some(-1),
+                Some(true),
+                vec![],
+                delta_logs(&["files/delta_log/1/-1/903/3"]),
+            ),
+            segment(
+                904,
+                None,
+                Some(true),
+                vec![],
+                delta_logs(&["files/delta_log/1/-1/904/4"]),
+            ),
+            // Empty partition-scoped L0 should not leave an empty bucket.
+            segment(905, Some(30), Some(true), vec![], vec![]),
+        ];
+        // collection_meta.json l0_segments: one collection-wide and one duplicate partition-scoped.
+        let l0_segments = vec![
+            segment(
+                906,
+                Some(-1),
+                Some(true),
+                vec![],
+                delta_logs(&["files/delta_log/1/-1/906/6"]),
+            ),
+            segment(
+                901,
+                Some(10),
+                Some(true),
+                vec![],
+                delta_logs(&["files/delta_log/1/10/901/1"]),
+            ),
+        ];
+
+        let data = build_binlog_collection_data(owned.iter(), &l0_segments).unwrap();
+        assert_eq!(data.segments.len(), 2);
+        assert_eq!(data.segments[0].segment_id, 101);
+        assert_eq!(data.segments[0].partition_id, Some(10));
+        assert_eq!(data.segments[1].segment_id, 102);
+        assert_eq!(data.segments[1].partition_id, Some(20));
+
+        // Collection-wide L0 gets 903, 904, and 906.
+        assert_eq!(data.l0_deltalogs.len(), 3);
+        // Partition-scoped L0 gets partition 10 (deduplicated) and partition 20, not 30.
+        assert_eq!(data.partition_l0_deltalogs.len(), 2);
+        assert_eq!(data.partition_l0_deltalogs[&10].len(), 1);
+        assert_eq!(data.partition_l0_deltalogs[&20].len(), 1);
+        assert!(!data.partition_l0_deltalogs.contains_key(&30));
+        assert!(data.has_deletes());
+    }
+
+    #[test]
+    fn has_deletes_recognizes_partition_only_l0() {
+        let owned = [
+            segment(
+                101,
+                Some(10),
+                Some(false),
+                insert_logs(&["files/insert_log/1/10/101/100/1"]),
+                vec![],
+            ),
+            segment(
+                901,
+                Some(10),
+                Some(true),
+                vec![],
+                delta_logs(&["files/delta_log/1/10/901/1"]),
+            ),
+        ];
+        let data = build_binlog_collection_data(owned.iter(), &[]).unwrap();
+        assert!(data.l0_deltalogs.is_empty());
+        assert_eq!(data.partition_l0_deltalogs.len(), 1);
+        assert!(data.has_deletes());
     }
 }
